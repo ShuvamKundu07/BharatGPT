@@ -6,8 +6,68 @@ import toast from 'react-hot-toast'
 
 const SideBar = ({isMenuOpen, setIsMenuOpen})=>{ 
 
-  const {chats, setSelectedChat, theme, setTheme, user, navigate, createNewChat, axios, setChats, fetchUsersChats, setToken, token}= useAppContext()
+  const {chats, selectedChat, setSelectedChat, theme, setTheme, user, navigate, createNewChat, axios, setChats, fetchUsersChats, setToken, token}= useAppContext()
   const [search ,setSearch]=useState('')
+  const [editingChatId, setEditingChatId] = useState(null)
+  const [editingName, setEditingName] = useState('')
+  const [savingRename, setSavingRename] = useState(false)
+
+  const getChatDisplayName = (chat) => {
+    if (chat.name && chat.name !== 'New Chat') return chat.name
+    return chat.messages.length > 0 ? chat.messages[0].content.slice(0, 32) : chat.name
+  }
+
+  const startRename = (e, chat) => {
+    e.stopPropagation()
+    setEditingChatId(chat._id)
+    setEditingName(getChatDisplayName(chat))
+  }
+
+  const cancelRename = (e) => {
+    e?.stopPropagation()
+    setEditingChatId(null)
+    setEditingName('')
+  }
+
+  const saveRename = async (e, chat) => {
+    e?.stopPropagation()
+    if (savingRename) return
+
+    const trimmed = editingName.trim()
+    if (!trimmed) {
+      toast.error('Chat name cannot be empty')
+      return
+    }
+
+    if (trimmed === getChatDisplayName(chat)) {
+      cancelRename()
+      return
+    }
+
+    try {
+      setSavingRename(true)
+      const { data } = await axios.post(
+        '/api/chat/rename',
+        { chatId: chat._id, name: trimmed },
+        { headers: { Authorization: `Bearer ${token}` } }
+      )
+
+      if (data.success && data.chat) {
+        setChats(prev => prev.map(item => (item._id === chat._id ? { ...item, name: data.chat.name, updatedAt: data.chat.updatedAt } : item)))
+        if (selectedChat?._id === chat._id) {
+          setSelectedChat(prev => (prev ? { ...prev, name: data.chat.name, updatedAt: data.chat.updatedAt } : prev))
+        }
+        toast.success('Chat renamed')
+        cancelRename()
+      } else {
+        toast.error(data.message || 'Failed to rename chat')
+      }
+    } catch (error) {
+      toast.error(error.response?.data?.message || error.message)
+    } finally {
+      setSavingRename(false)
+    }
+  }
 
   const logout = () =>{
     localStorage.removeItem('token')
@@ -65,31 +125,105 @@ const SideBar = ({isMenuOpen, setIsMenuOpen})=>{
 
       <div className='flex-1 overflow-y-scroll mt-3 text-sm space-y-3'>
         {
-          chats?.filter(chat =>
-            chat.messages[0]
-              ? chat.messages[0]?.content.toLowerCase().includes(search.toLowerCase())
-              : chat.name.toLowerCase().includes(search.toLowerCase())
-          ).map(chat => {
+          chats?.filter(chat => {
+            const q = search.toLowerCase()
+            const titleMatch = getChatDisplayName(chat).toLowerCase().includes(q)
+            const msgMatch = chat.messages[0]?.content?.toLowerCase().includes(q)
+            return titleMatch || msgMatch
+          }).map(chat => {
+            const isEditing = editingChatId === chat._id
             return (
               <div 
-                onClick={()=>{navigate('/');setSelectedChat(chat);setIsMenuOpen(false)}}
+                onClick={()=>{
+                  if (isEditing) return
+                  navigate('/')
+                  setSelectedChat(chat)
+                  setIsMenuOpen(false)
+                }}
                 key={chat._id} 
-                className='p-2 px-4 dark:bg-[#57317C]/10 border border-gray-300 dark:border-[#80609F]/15 rounded-md cursor-pointer flex justify-between group'
+                className='p-2 px-4 dark:bg-[#57317C]/10 border border-gray-300 dark:border-[#80609F]/15 rounded-md cursor-pointer flex items-center justify-between gap-2 group'
               >
-                <div>
-                  <p className='truncate w-full'>
-                    {chat.messages.length > 0 ? chat.messages[0].content.slice(0, 32) : chat.name}
-                  </p>
-                  <p className='text-xs text-gray-500 dark:text-[#B1A6C0]'>
-                    {moment(chat.updatedAt).fromNow()}
-                  </p>
+                <div className='min-w-0 flex-1'>
+                  {isEditing ? (
+                    <input
+                      autoFocus
+                      type='text'
+                      value={editingName}
+                      maxLength={80}
+                      disabled={savingRename}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setEditingName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          saveRename(e, chat)
+                        } else if (e.key === 'Escape') {
+                          cancelRename(e)
+                        }
+                      }}
+                      className='w-full text-sm px-1.5 py-0.5 rounded border border-purple-400 dark:border-[#80609F] bg-white dark:bg-[#2a1f36] text-gray-900 dark:text-white outline-none'
+                    />
+                  ) : (
+                    <>
+                      <p className='truncate w-full'>
+                        {getChatDisplayName(chat)}
+                      </p>
+                      <p className='text-xs text-gray-500 dark:text-[#B1A6C0]'>
+                        {moment(chat.updatedAt).fromNow()}
+                      </p>
+                    </>
+                  )}
                 </div>
-                <img 
-                  onClick={e => toast.promise(deleteChat(e, chat._id), {loading: 'deleting...'})}
-                  src={assets.bin_icon} 
-                  className='w-4 cursor-pointer not-dark:invert'
-                  alt="" 
-                />
+
+                <div className='flex items-center gap-2 shrink-0'>
+                  {isEditing ? (
+                    <>
+                      <button
+                        type='button'
+                        title='Save name'
+                        disabled={savingRename}
+                        onClick={(e) => saveRename(e, chat)}
+                        className='text-emerald-600 dark:text-emerald-400 hover:opacity-80 cursor-pointer'
+                      >
+                        <svg className='w-4 h-4' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2.2' strokeLinecap='round' strokeLinejoin='round'>
+                          <polyline points='20 6 9 17 4 12' />
+                        </svg>
+                      </button>
+                      <button
+                        type='button'
+                        title='Cancel rename'
+                        disabled={savingRename}
+                        onClick={cancelRename}
+                        className='text-gray-500 dark:text-[#B1A6C0] hover:text-gray-800 dark:hover:text-white cursor-pointer'
+                      >
+                        <svg className='w-4 h-4' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'>
+                          <line x1='18' y1='6' x2='6' y2='18' />
+                          <line x1='6' y1='6' x2='18' y2='18' />
+                        </svg>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type='button'
+                        title='Rename chat'
+                        onClick={(e) => startRename(e, chat)}
+                        className='text-gray-500 dark:text-[#C8B9DC] hover:text-purple-600 dark:hover:text-white cursor-pointer'
+                      >
+                        <svg className='w-3.5 h-3.5' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'>
+                          <path d='M12 20h9' />
+                          <path d='M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z' />
+                        </svg>
+                      </button>
+                      <img 
+                        onClick={e => toast.promise(deleteChat(e, chat._id), {loading: 'deleting...'})}
+                        src={assets.bin_icon} 
+                        className='w-4 cursor-pointer not-dark:invert'
+                        alt="Delete chat" 
+                      />
+                    </>
+                  )}
+                </div>
               </div>
             );
           })

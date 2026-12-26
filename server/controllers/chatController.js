@@ -1,3 +1,4 @@
+import mongoose from "mongoose"
 import Chat from "../models/Chat.js"
 
 //API Controller for creating a new chat
@@ -34,7 +35,7 @@ export const getChat = async (req, res) =>{
 }
 
 
-// API Controller for deletin a chat
+// API Controller for deleting a chat
 export const deleteChat = async (req, res) =>{
     try{
         const userId = req.user._id
@@ -46,5 +47,40 @@ export const deleteChat = async (req, res) =>{
 
     }catch(error){
         res.json({success: false, message: error.message});
+    }
+}
+
+// API Controller for renaming a chat
+export const renameChat = async (req, res) => {
+    try {
+        const userId = req.user._id
+        const { chatId, name } = req.body
+
+        if (!mongoose.Types.ObjectId.isValid(chatId)) {
+            return res.status(400).json({ success: false, message: "Invalid chat ID" })
+        }
+
+        const trimmedName = String(name || "").trim()
+        if (!trimmedName) {
+            return res.status(400).json({ success: false, message: "Chat name cannot be empty" })
+        }
+
+        if (trimmedName.length > 80) {
+            return res.status(400).json({ success: false, message: "Chat name must be 80 characters or fewer" })
+        }
+
+        const chat = await Chat.findOneAndUpdate(
+            { _id: chatId, userId },
+            { $set: { name: trimmedName } },
+            { new: true }
+        )
+
+        if (!chat) {
+            return res.status(404).json({ success: false, message: "Chat not found" })
+        }
+
+        return res.json({ success: true, message: "Chat renamed", chat })
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message })
     }
 }
