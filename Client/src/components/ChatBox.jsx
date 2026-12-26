@@ -31,7 +31,6 @@ function ChatBox() {
 
   const [prompt, setPrompt] = useState('');
   const [mode, setMode] = useState('text');
-  const [isPublished, setIsPublished]= useState(false);
 
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -193,7 +192,7 @@ function ChatBox() {
       } else {
         setMessages(prev => [...prev, {role: 'user', content: promptCopy, timestamp: Date.now(), isImage: false}])
 
-        const {data} = await axios.post(`/api/message/${mode}`, {chatId: selectedChat._id, prompt: promptCopy, isPublished}, {headers: {Authorization: `Bearer ${token}`}})
+        const {data} = await axios.post(`/api/message/${mode}`, {chatId: selectedChat._id, prompt: promptCopy}, {headers: {Authorization: `Bearer ${token}`}})
 
         if(data.success){
           succeeded = true;
@@ -271,13 +270,6 @@ function ChatBox() {
           </div>
         }
       </div>
-
-      {!isDocumentMode && mode === 'image' && (
-        <label className='flex justify-center items-center gap-2 mb-3 text-sm mx-auto'>
-          <p className='text-xs'>Publish Generated Image to Community</p>
-          <input type="checkbox" className='cursor-pointer' checked={isPublished} onChange={(e)=>setIsPublished(e.target.checked)}/>
-        </label>
-      )}
 
       {/* Uploaded Document Status & Switcher */}
       <DocumentBar
