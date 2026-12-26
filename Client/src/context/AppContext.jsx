@@ -13,6 +13,8 @@ export const AppContextProvider =({children})=>{
     const [user, setUser]=useState(null);
     const [chats, setChats]=useState([]);
     const [selectedChat, setSelectedChat]=useState(null);
+    const [documents, setDocuments]=useState([]);
+    const [activeDocument, setActiveDocument]=useState(null);
     const [theme, setTheme]=useState(localStorage.getItem('theme') || 'light');
     const [token, setToken] = useState(localStorage.getItem('token') || null);
     const [loadingUser, setLoadingUser] = useState(true)
@@ -98,15 +100,95 @@ const createNewChat = async()=>{
         localStorage.setItem('theme',theme)
     },[theme])
 
+    const fetchDocuments = async () => {
+        if (!token) return;
+        try {
+            const { data } = await axios.get('/api/documents', {
+                headers: { Authorization: `Bearer ${token}` }
+            });
+            if (data.success) {
+                setDocuments(data.documents);
+                setActiveDocument(prev => {
+                    if (!prev) return null;
+                    return data.documents.find(doc => doc._id === prev._id) || null;
+                });
+            }
+        } catch (error) {
+            console.error("Failed to fetch documents:", error.message);
+        }
+    };
+
+    const deleteDocument = async (documentId) => {
+        try {
+            const { data } = await axios.delete(`/api/documents/${documentId}`, {
+                headers: { Authorization: `Bearer ${token}` }
+            });
+            if (data.success) {
+                setDocuments(prev => prev.filter(doc => doc._id !== documentId));
+                setActiveDocument(prev => (prev?._id === documentId ? null : prev));
+                toast.success(data.message);
+            } else {
+                toast.error(data.message);
+            }
+        } catch (error) {
+            toast.error(error.response?.data?.message || error.message);
+        }
+    };
+
     useEffect(()=>{
         if(user){
             fetchUsersChats();
+            fetchDocuments();
         }
         else{
             setChats([]);
             setSelectedChat(null);
+            setDocuments([]);
+            setActiveDocument(null);
         }
     },[user])
+
+    // Poll processing documents until they reach a terminal state
+    useEffect(() => {
+        const hasPending = documents.some(
+            doc => doc.status === 'pending' || doc.status === 'processing'
+        );
+        if (!user || !token || !hasPending) return;
+
+        const interval = setInterval(async () => {
+            const processingDocs = documents.filter(
+                doc => doc.status === 'pending' || doc.status === 'processing'
+            );
+
+            for (const doc of processingDocs) {
+                try {
+                    const { data } = await axios.get(`/api/documents/${doc._id}`, {
+                        headers: { Authorization: `Bearer ${token}` }
+                    });
+                    if (data.success && data.document) {
+                        const updated = data.document;
+                        setDocuments(prev =>
+                            prev.map(item => (item._id === updated._id ? updated : item))
+                        );
+                        setActiveDocument(prev =>
+                            prev?._id === updated._id ? updated : prev
+                        );
+                        if (updated.status === 'ready' && doc.status !== 'ready') {
+                            toast.success(`${updated.originalName} is ready for questions!`);
+                        } else if (updated.status === 'ocr_required' && doc.status !== 'ocr_required') {
+                            toast.error(`${updated.originalName}: OCR is required for this scanned PDF.`);
+                        } else if (updated.status === 'failed' && doc.status !== 'failed') {
+                            toast.error(updated.errorMessage || `Failed to process ${updated.originalName}`);
+                        }
+                    }
+                } catch (error) {
+                    console.error("Status poll failed:", error.message);
+                }
+            }
+        }, 3000);
+
+        return () => clearInterval(interval);
+    }, [documents, user, token])
 
     useEffect(()=>{
         if(token) {
@@ -119,7 +201,9 @@ const createNewChat = async()=>{
     },[token])
 
     const value={
-        navigate, user, setUser, fetchUser, chats, setChats, selectedChat, setSelectedChat, theme, setTheme, createNewChat, loadingUser, fetchUsersChats, token, setToken, axios
+        navigate, user, setUser, fetchUser, chats, setChats, selectedChat, setSelectedChat,
+        documents, setDocuments, activeDocument, setActiveDocument, fetchDocuments, deleteDocument,
+        theme, setTheme, createNewChat, loadingUser, fetchUsersChats, token, setToken, axios
     }
     return(
         <AppContext.Provider value={value}>

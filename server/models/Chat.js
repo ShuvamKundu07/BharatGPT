@@ -11,6 +11,17 @@ const ChatSchema = new mongoose.Schema({
             role: {type: String, required: true},
             content: {type: String, required: true},
             timestamp: {type: Number, required: true},
+            documentId: {type: mongoose.Schema.Types.ObjectId, ref: 'Document', default: undefined},
+            sources: {
+                type: [
+                    {
+                        filename: {type: String, required: true},
+                        pageNumber: {type: Number, required: true},
+                        chunkIndex: {type: Number, default: undefined},
+                    }
+                ],
+                default: undefined,
+            },
         }
     ]
 },{timestamps: true})

@@ -1,15 +1,30 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useAppContext } from '../context/AppContext'
 import { assets } from '../assets/assets';
-import { useState } from 'react';
 import Message from './Message';
+import DocumentBar from './DocumentBar';
 import toast from 'react-hot-toast';
+
+const MAX_PDF_SIZE_MB = Number(import.meta.env.VITE_MAX_PDF_SIZE_MB) || 4;
 
 function ChatBox() {
 
   const containerRef = useRef(null)
+  const fileInputRef = useRef(null)
 
-  const {selectedChat, theme, user, axios, token, setUser} = useAppContext();
+  const {
+    selectedChat,
+    theme,
+    user,
+    axios,
+    token,
+    setUser,
+    documents,
+    setDocuments,
+    activeDocument,
+    setActiveDocument,
+    deleteDocument,
+  } = useAppContext();
 
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -18,19 +33,170 @@ function ChatBox() {
   const [mode, setMode] = useState('text');
   const [isPublished, setIsPublished]= useState(false);
 
-  const onSubmit = async(e) => {
-    if (loading) return;
-    try {
-      e.preventDefault();
-      if(!user) return toast('Login to send message')
-        setLoading(true)
-        const promptCopy = prompt
-        setPrompt('')
-        setMessages(prev => [...prev, {role: 'user', content: prompt, timestamp: Date.now(), isImage: false}])
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadingFileName, setUploadingFileName] = useState('');
 
-        const {data} = await axios.post(`/api/message/${mode}`, {chatId: selectedChat._id, prompt, isPublished}, {headers: {Authorization: token}})
+  const isDocumentMode = Boolean(activeDocument && activeDocument.status === 'ready');
+
+  const handleFileChange = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (!user) return toast('Login to upload a PDF');
+
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (!isPdf) {
+      return toast.error('Please select a valid PDF file (.pdf).');
+    }
+
+    if (file.size > MAX_PDF_SIZE_MB * 1024 * 1024) {
+      return toast.error(`PDF must be smaller than ${MAX_PDF_SIZE_MB} MB.`);
+    }
+
+    const formData = new FormData();
+    formData.append('file', file);
+
+    setUploading(true);
+    setUploadProgress(0);
+    setUploadingFileName(file.name);
+
+    try {
+      const { data } = await axios.post('/api/documents/upload', formData, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'multipart/form-data',
+        },
+        onUploadProgress: (progressEvent) => {
+          if (progressEvent.total) {
+            const percent = Math.round((progressEvent.loaded * 100) / progressEvent.total);
+            setUploadProgress(percent);
+          }
+        },
+      });
+
+      if (data.success && data.document) {
+        const uploadedDoc = data.document;
+        setDocuments((prev) => [uploadedDoc, ...prev]);
+        setActiveDocument(uploadedDoc);
+
+        if (uploadedDoc.status === 'ready') {
+          toast.success(`${uploadedDoc.originalName} is ready for questions!`);
+        } else if (uploadedDoc.status === 'ocr_required') {
+          toast.error(uploadedDoc.errorMessage || 'This scanned PDF requires OCR before indexing.');
+        } else if (uploadedDoc.status === 'failed') {
+          toast.error(uploadedDoc.errorMessage || 'Failed to process the uploaded PDF.');
+        } else {
+          toast.success('PDF uploaded! Processing document...');
+        }
+      } else {
+        toast.error(data.message || 'Upload failed.');
+      }
+    } catch (error) {
+      toast.error(error.response?.data?.message || error.message || 'Failed to upload PDF.');
+    } finally {
+      setUploading(false);
+      setUploadProgress(0);
+      setUploadingFileName('');
+    }
+  };
+
+  const handleRetryDocument = async (documentId) => {
+    try {
+      const { data } = await axios.post(
+        `/api/documents/${documentId}/retry`,
+        {},
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (data.success && data.document) {
+        const updatedDoc = data.document;
+        setDocuments((prev) =>
+          prev.map((doc) => (doc._id === documentId ? updatedDoc : doc))
+        );
+        setActiveDocument(updatedDoc);
+
+        if (updatedDoc.status === 'ready') {
+          toast.success(`${updatedDoc.originalName} is ready for questions!`);
+        } else if (updatedDoc.status === 'ocr_required') {
+          toast.error(updatedDoc.errorMessage || 'This scanned PDF requires OCR.');
+        } else if (updatedDoc.status === 'failed') {
+          toast.error(updatedDoc.errorMessage || 'Reprocessing failed.');
+        } else {
+          toast.success('Reprocessing document...');
+        }
+      } else {
+        toast.error(data.message);
+      }
+    } catch (error) {
+      toast.error(error.response?.data?.message || error.message);
+    }
+  };
+
+  const handleDeleteDocument = async (documentId) => {
+    const confirmed = window.confirm(
+      'Delete this PDF, its stored file, and all indexed embeddings?'
+    );
+    if (!confirmed) return;
+    await deleteDocument(documentId);
+  };
+
+  const onSubmit = async(e) => {
+    e.preventDefault();
+    if (loading) return;
+
+    const promptCopy = prompt.trim();
+    if (!promptCopy) return;
+    if (!user) return toast('Login to send message');
+
+    // Guard when a document is attached but still indexing or errored
+    if (activeDocument && activeDocument.status !== 'ready') {
+      if (activeDocument.status === 'ocr_required') {
+        return toast.error('This PDF is scanned and requires OCR. Remove or detach it to chat normally.');
+      }
+      if (activeDocument.status === 'failed') {
+        return toast.error('Document processing failed. Retry or detach it to chat normally.');
+      }
+      return toast('Document is still processing. Please wait until it is ready.');
+    }
+
+    let succeeded = false;
+
+    try {
+      setLoading(true);
+      setPrompt('');
+
+      if (isDocumentMode) {
+        const userMessage = {
+          role: 'user',
+          content: promptCopy,
+          timestamp: Date.now(),
+          isImage: false,
+          documentId: activeDocument._id,
+        };
+        setMessages((prev) => [...prev, userMessage]);
+
+        const { data } = await axios.post(
+          `/api/documents/${activeDocument._id}/chat`,
+          { question: promptCopy, chatId: selectedChat?._id },
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+
+        if (data.success) {
+          succeeded = true;
+          setMessages((prev) => [...prev, data.reply]);
+          setUser((prev) => ({ ...prev, credits: prev.credits - 1 }));
+        } else {
+          toast.error(data.message);
+          setMessages((prev) => prev.slice(0, -1));
+        }
+      } else {
+        setMessages(prev => [...prev, {role: 'user', content: promptCopy, timestamp: Date.now(), isImage: false}])
+
+        const {data} = await axios.post(`/api/message/${mode}`, {chatId: selectedChat._id, prompt: promptCopy, isPublished}, {headers: {Authorization: `Bearer ${token}`}})
 
         if(data.success){
+          succeeded = true;
           setMessages(prev => [...prev, data.reply])
           
           //decrease credit
@@ -43,15 +209,19 @@ function ChatBox() {
         }
         else{
           toast.error(data.message)
-          setPrompt(promptCopy)
+          setMessages((prev) => prev.slice(0, -1));
         }
+      }
     } 
     catch (error) {
-      toast.error(error.message)
+      toast.error(error.response?.data?.message || error.message);
+      setMessages((prev) => prev.slice(0, -1));
     }
     finally{
-      setPrompt('')
-      setLoading(false)
+      if (!succeeded) {
+        setPrompt(promptCopy);
+      }
+      setLoading(false);
     }
   }
 
@@ -76,11 +246,17 @@ function ChatBox() {
       {/* Chat Messages */}
       <div ref={containerRef} className='flex-1 mb-5 overflow-y-scroll'>
         {messages.length === 0 && (
-          <div className='flex flex-col items-center justify-center gap-3  text-primary h-full'> 
+          <div className='flex flex-col items-center justify-center gap-3 text-primary h-full'> 
             <img src={theme === 'dark'? assets.logo_full : assets.logo_full_dark } className='w-full max-w-56 sm:max-w-68' alt="" />
 
-            <p className='mt-5 text-4xl sm:text-center text-gray-400 dark:text-white'>Ask me anything.</p>
-
+            <p className='mt-5 text-4xl sm:text-center text-gray-400 dark:text-white'>
+              {isDocumentMode ? 'Ask about your PDF.' : 'Ask me anything.'}
+            </p>
+            {isDocumentMode && (
+              <p className='text-sm text-gray-500 dark:text-[#C8B9DC] text-center max-w-md'>
+                Chatting with <span className='font-medium'>{activeDocument.originalName}</span> ({activeDocument.totalPages} pages indexed)
+              </p>
+            )}
           </div>
         )}
 
@@ -96,20 +272,69 @@ function ChatBox() {
         }
       </div>
 
-      {mode === 'image' && (
+      {!isDocumentMode && mode === 'image' && (
         <label className='flex justify-center items-center gap-2 mb-3 text-sm mx-auto'>
           <p className='text-xs'>Publish Generated Image to Community</p>
           <input type="checkbox" className='cursor-pointer' checked={isPublished} onChange={(e)=>setIsPublished(e.target.checked)}/>
         </label>
       )}
 
+      {/* Uploaded Document Status & Switcher */}
+      <DocumentBar
+        documents={documents}
+        activeDocument={activeDocument}
+        uploading={uploading}
+        uploadProgress={uploadProgress}
+        uploadingFileName={uploadingFileName}
+        onSelectDocument={setActiveDocument}
+        onDetachDocument={() => setActiveDocument(null)}
+        onDeleteDocument={handleDeleteDocument}
+        onRetryDocument={handleRetryDocument}
+      />
+
+      {/* Hidden PDF File Input */}
+      <input
+        ref={fileInputRef}
+        type='file'
+        accept='.pdf,application/pdf'
+        className='hidden'
+        onChange={handleFileChange}
+      />
+
       {/* Prompt Input Box */}
-      <form onSubmit={onSubmit} className='bg-primary/20 dark:bg-[#583C79]/30 border border-primary dark:border-[#80609F]/30 rounded-full w-full max-w-2xl p-3 pl-4 mx-auto flex gap-4 items-center'>
-        <select onChange={(e)=>setMode(e.target.value)} value={mode} className='text-sm pl-3 pr-2 outline-none'>
-          <option value="text" className='dark:bg-purple-900'>Text</option>
-          <option value="image" className='dark:bg-purple-900'>Image</option>
-        </select>
-        <input onChange={(e)=>setPrompt(e.target.value)} value={prompt} type="text" placeholder='Type your prompt here...' className='flex-1 w-full text-sm outline-none' required/>
+      <form onSubmit={onSubmit} className='bg-primary/20 dark:bg-[#583C79]/30 border border-primary dark:border-[#80609F]/30 rounded-full w-full max-w-2xl p-3 pl-4 mx-auto flex gap-3 items-center'>
+        <button
+          type='button'
+          onClick={() => fileInputRef.current?.click()}
+          disabled={uploading}
+          title='Upload PDF'
+          aria-label='Upload PDF'
+          className='flex items-center justify-center w-8 h-8 rounded-full hover:bg-purple-200/70 dark:hover:bg-[#80609F]/40 text-purple-700 dark:text-primary transition-colors cursor-pointer shrink-0 disabled:opacity-50'
+        >
+          <svg className='w-4.5 h-4.5' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'>
+            <path d='M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48' />
+          </svg>
+        </button>
+
+        {isDocumentMode ? (
+          <span className='text-xs font-medium px-2.5 py-1 rounded-full bg-purple-200/80 text-purple-900 dark:bg-[#80609F]/40 dark:text-[#E6CCFF] shrink-0'>
+            PDF
+          </span>
+        ) : (
+          <select onChange={(e)=>setMode(e.target.value)} value={mode} className='text-sm pl-1 pr-2 outline-none'>
+            <option value="text" className='dark:bg-purple-900'>Text</option>
+            <option value="image" className='dark:bg-purple-900'>Image</option>
+          </select>
+        )}
+
+        <input
+          onChange={(e)=>setPrompt(e.target.value)}
+          value={prompt}
+          type="text"
+          placeholder={isDocumentMode ? 'Ask anything about your document...' : 'Type your prompt here...'}
+          className='flex-1 w-full text-sm outline-none'
+          required
+        />
         <button type="submit" disabled={loading}>
           <img src={loading ? assets.stop_icon : assets.send_icon} className='w-8 cursor-pointer' alt="" />
         </button>

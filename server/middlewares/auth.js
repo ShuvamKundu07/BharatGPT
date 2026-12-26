@@ -10,8 +10,6 @@ export const protect = async(req, res, next) => {
     }
 
     try {
-        console.log("Original Token received:", token);
-
         // 2. If it has "Bearer ", slice it off to get the raw token string
         if (token.startsWith('Bearer ')) {
             token = token.split(' ')[1];
@@ -19,9 +17,6 @@ export const protect = async(req, res, next) => {
 
         // 3. Clean any accidental quotes that localStorage might have attached
         token = token.replace(/^["']|["']$/g, '');
-        
-        console.log("Cleaned Token for verification:", token);
-        console.log("JWT_SECRET used:", process.env.JWT_SECRET);
 
         // 4. Verify the raw token
         const decoded = jwt.verify(token, process.env.JWT_SECRET);

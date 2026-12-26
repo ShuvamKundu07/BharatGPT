@@ -16,6 +16,7 @@ const connectDB = async (req, res, next) => {
         console.log("Initializing database connection instance on Vercel...");
         
         const connectionInstance = await mongoose.connect(process.env.MONGODB_URI, {
+            dbName: process.env.MONGODB_DB_NAME || 'bharatgpt',
             serverSelectionTimeoutMS: 5000, // Kill the operation after 5 seconds instead of waiting 10
         });
         
