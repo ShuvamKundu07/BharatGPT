@@ -67,6 +67,43 @@ export const textMessageController = async(req, res) => {
 }
 
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const fetchGeneratedImage = async (generatedImageUrl, maxWaitMs = 50000) => {
+    const startedAt = Date.now();
+    const maxAttempts = 4;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const remainingMs = maxWaitMs - (Date.now() - startedAt);
+        if (remainingMs <= 1000) break;
+
+        const response = await axios.get(generatedImageUrl, {
+            responseType: "arraybuffer",
+            timeout: Math.min(25000, remainingMs),
+        });
+
+        const contentType = String(response.headers["content-type"] || "").toLowerCase();
+        const isIntermediate =
+            String(response.headers["is-intermediate-response"] || "").toLowerCase() === "true";
+
+        if (!isIntermediate && contentType.startsWith("image/") && response.data?.byteLength > 0) {
+            return {
+                buffer: Buffer.from(response.data),
+                contentType: contentType.split(";")[0].trim(),
+            };
+        }
+
+        // ImageKit caches intermediate "being prepared" responses for s-maxage=10s
+        if (attempt < maxAttempts) {
+            const waitMs = Math.min(11000, maxWaitMs - (Date.now() - startedAt) - 1000);
+            if (waitMs <= 0) break;
+            await sleep(waitMs);
+        }
+    }
+
+    throw new Error("Image is taking longer than expected to generate. Please try again in a few seconds.");
+};
+
 // Image Generation Message Controller 
 export const imageMessageController = async (req, res) => {
     try {
@@ -94,18 +131,20 @@ export const imageMessageController = async (req, res) => {
 
         // 4. Encode prompt & construct generation URL
         const encodedPrompt = encodeURIComponent(prompt);
-        const generatedImageUrl = `${process.env.IMAGEKIT_URL_ENDPOINT}/ik-genimg-prompt-${encodedPrompt}/bharatgpt/${Date.now()}.png?tr=w-800,h-800`;
+        const timestamp = Date.now();
+        const generatedImageUrl = `${process.env.IMAGEKIT_URL_ENDPOINT}/ik-genimg-prompt-${encodedPrompt}/bharatgpt/${timestamp}.png?tr=w-800,h-800`;
 
-        // 5. Trigger generation & fetch from ImageKit
-        const aiImageResponse = await axios.get(generatedImageUrl, { responseType: "arraybuffer" });
+        // 5. Fetch real generated image (polling past ImageKit's intermediate "being prepared" response)
+        const { buffer: imageBuffer, contentType } = await fetchGeneratedImage(generatedImageUrl);
 
-        // 6. Convert to Base64
-        const base64Image = `data:image/png;base64,${Buffer.from(aiImageResponse.data, "binary").toString('base64')}`;
+        // 6. Convert real image bytes to Base64 using actual MIME type
+        const ext = contentType === "image/jpeg" ? "jpg" : contentType === "image/webp" ? "webp" : "png";
+        const base64Image = `data:${contentType};base64,${imageBuffer.toString('base64')}`;
 
         // 7. Upload to ImageKit Media Library
         const uploadResponse = await imagekit.upload({
             file: base64Image,
-            fileName: `${Date.now()}.png`,
+            fileName: `${timestamp}.${ext}`,
             folder: "bharatgpt"
         });
 
