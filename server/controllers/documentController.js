@@ -24,6 +24,7 @@ const sanitizeDocument = (doc) => ({
     fileSize: doc.fileSize,
     totalPages: doc.totalPages,
     totalChunks: doc.totalChunks,
+    ocrUsed: Boolean(doc.ocrUsed),
     status: doc.status,
     errorMessage: doc.errorMessage,
     createdAt: doc.createdAt,

@@ -12,6 +12,8 @@ const ChatSchema = new mongoose.Schema({
             content: {type: String, required: true},
             timestamp: {type: Number, required: true},
             documentId: {type: mongoose.Schema.Types.ObjectId, ref: 'Document', default: undefined},
+            attachmentUrl: {type: String, default: undefined},
+            attachmentType: {type: String, default: undefined},
             sources: {
                 type: [
                     {

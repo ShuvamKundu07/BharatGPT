@@ -1,8 +1,10 @@
 import axios from "axios"
+import crypto from "crypto"
 import Chat from "../models/Chat.js"
 import User from "../models/User.js"
 import imagekit from "../configs/imageKit.js"
 import openai from "../configs/openai.js"
+import { buildImageOcrMessages } from "../services/ocr/ocrService.js"
 
 
 // Text-based AI Chat Message Controller
@@ -283,5 +285,142 @@ export const imageMessageController = async (req, res) => {
             });
         }
         return res.json({ success: false, message: error.message });
+    }
+}
+
+// Streaming Image OCR + Visual Q&A Controller (SSE using Gemini Vision)
+export const streamImageOcrController = async (req, res) => {
+    const userId = req.user._id;
+    const { chatId, prompt } = req.body;
+
+    try {
+        if (req.user.credits < 1) {
+            return res.status(402).json({
+                success: false,
+                message: "You don't have enough credits to use this feature",
+            });
+        }
+
+        const chat = await Chat.findOne({ userId, _id: chatId });
+        if (!chat) {
+            return res.status(404).json({
+                success: false,
+                message: "Chat session not found",
+            });
+        }
+
+        const file = req.file;
+        const mimeType = file.normalizedMimeType || file.mimetype || "image/png";
+        const ext = mimeType === "image/jpeg" ? "jpg" : mimeType === "image/webp" ? "webp" : "png";
+        const base64Data = file.buffer.toString("base64");
+        const cleanPrompt =
+            String(prompt || "").trim() ||
+            "Extract all text from this image and explain or summarize it clearly.";
+
+        // Store image thumbnail in ImageKit so chat history continues rendering it
+        let attachmentUrl = null;
+        try {
+            const uploadRes = await imagekit.upload({
+                file: `data:${mimeType};base64,${base64Data}`,
+                fileName: `ocr_${userId}_${crypto.randomUUID()}.${ext}`,
+                folder: process.env.IMAGEKIT_OCR_FOLDER || "bharatgpt/ocr",
+            });
+            attachmentUrl = uploadRes.url;
+        } catch (uploadErr) {
+            console.error("OCR thumbnail upload failed:", uploadErr.message);
+        }
+
+        const visionMessages = buildImageOcrMessages({
+            prompt: cleanPrompt,
+            mimeType,
+            base64Data,
+        });
+
+        // Open SSE stream
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.flushHeaders?.();
+
+        let clientClosed = false;
+        res.on("close", () => {
+            if (!res.writableEnded) {
+                clientClosed = true;
+            }
+        });
+
+        const sendEvent = (payload) => {
+            if (clientClosed || res.writableEnded) return;
+            res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        };
+
+        const stream = await openai.chat.completions.create({
+            model: process.env.OCR_MODEL || "gemini-2.5-flash",
+            messages: visionMessages,
+            stream: true,
+        });
+
+        let fullText = "";
+        for await (const chunk of stream) {
+            if (clientClosed) break;
+            const delta = chunk.choices?.[0]?.delta?.content || "";
+            if (delta) {
+                fullText += delta;
+                sendEvent({ type: "delta", text: delta });
+            }
+        }
+
+        if (clientClosed) {
+            return res.end();
+        }
+
+        const finalContent = fullText.trim();
+        if (!finalContent) {
+            sendEvent({ type: "error", message: "Could not extract a response from this image." });
+            return res.end();
+        }
+
+        const now = Date.now();
+        const userMessage = {
+            role: "user",
+            content: cleanPrompt,
+            timestamp: now,
+            isImage: false,
+            ...(attachmentUrl ? { attachmentUrl, attachmentType: mimeType } : {}),
+        };
+
+        const reply = {
+            role: "assistant",
+            content: finalContent,
+            timestamp: now,
+            isImage: false,
+        };
+
+        const creditUpdate = await User.updateOne(
+            { _id: userId, credits: { $gte: 1 } },
+            { $inc: { credits: -1 } }
+        );
+
+        if (creditUpdate.modifiedCount === 0) {
+            sendEvent({ type: "error", message: "You don't have enough credits to use this feature" });
+            return res.end();
+        }
+
+        chat.messages.push(userMessage);
+        chat.messages.push(reply);
+        await chat.save();
+
+        sendEvent({ type: "done", reply, attachmentUrl });
+        return res.end();
+    } catch (error) {
+        console.error("Stream Image OCR Failure:", error.message);
+        if (!res.headersSent) {
+            return res.status(500).json({ success: false, message: error.message || "OCR processing failed." });
+        }
+        if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ type: "error", message: error.message || "OCR streaming failed." })}\n\n`);
+            return res.end();
+        }
     }
 }

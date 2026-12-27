@@ -4,9 +4,11 @@ import DocumentChunk from "../../models/DocumentChunk.js";
 import { getFileBuffer } from "../storage/fileStorageService.js";
 import { chunkPages } from "./chunkingService.js";
 import { embedDocuments } from "./embeddingService.js";
+import { extractPagesFromScannedPdf } from "../ocr/ocrService.js";
 
 const INSERT_BATCH_SIZE = 100;
 const MIN_TOTAL_ALNUM_CHARS = 30;
+const MIN_PAGE_ALNUM_CHARS = 40;
 const activeIngestions = new Set();
 
 class IngestionError extends Error {
@@ -97,29 +99,36 @@ const parsePdfBuffer = async (buffer) => {
         }
 
         const pages = [];
+        const sparsePageNumbers = [];
         let totalAlnumChars = 0;
 
         for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
             const page = await pdfDocument.getPage(pageNumber);
             const textContent = await page.getTextContent();
             const text = extractPageText(textContent);
+            const alnumLength = text.replace(/[^a-zA-Z0-9\u0900-\u097F]/g, "").length;
 
             if (text) {
-                pages.push({ pageNumber, text });
-                const alnum = text.replace(/[^a-zA-Z0-9\u0900-\u097F]/g, "");
-                totalAlnumChars += alnum.length;
+                pages.push({ pageNumber, text, alnumLength });
+                totalAlnumChars += alnumLength;
+            }
+
+            if (alnumLength < MIN_PAGE_ALNUM_CHARS) {
+                sparsePageNumbers.push(pageNumber);
             }
             page.cleanup();
         }
 
-        if (totalAlnumChars < MIN_TOTAL_ALNUM_CHARS) {
-            throw new IngestionError(
-                "No extractable text was found in this PDF. It appears to be scanned or image-based — OCR is required before it can be indexed.",
-                "ocr_required"
-            );
-        }
+        const isPureScannedPdf = totalAlnumChars < MIN_TOTAL_ALNUM_CHARS;
+        const hasSparseImagePages = sparsePageNumbers.length > 0;
 
-        return { totalPages, pages };
+        return {
+            totalPages,
+            pages,
+            sparsePageNumbers,
+            needsOcr: isPureScannedPdf || hasSparseImagePages,
+            isPureScannedPdf,
+        };
     } finally {
         if (typeof pdfDocument.cleanup === "function") {
             await pdfDocument.cleanup();
@@ -158,7 +167,60 @@ export const processDocument = async (documentId, options = {}) => {
         await doc.save();
 
         const buffer = options.buffer || (await getFileBuffer({ storageKey: doc.storageKey }));
-        const { totalPages, pages } = await parsePdfBuffer(buffer);
+        let { totalPages, pages, sparsePageNumbers, needsOcr, isPureScannedPdf } =
+            await parsePdfBuffer(buffer);
+        let ocrUsed = false;
+
+        if (needsOcr) {
+            try {
+                const ocrResult = await extractPagesFromScannedPdf({ buffer, totalPages });
+                if (!ocrResult.ok) {
+                    // Only fail the whole document if it had no usable embedded text at all
+                    if (isPureScannedPdf) {
+                        throw new IngestionError(ocrResult.reason, "ocr_required");
+                    }
+                    console.warn(`Partial OCR skipped for ${idKey}: ${ocrResult.reason}`);
+                } else {
+                    const ocrByPage = new Map(ocrResult.pages.map((p) => [p.pageNumber, p.text]));
+
+                    if (isPureScannedPdf) {
+                        pages = ocrResult.pages;
+                        ocrUsed = true;
+                    } else {
+                        // Merge: replace sparse/image-only/watermarked pages with OCR text
+                        const existingByPage = new Map(pages.map((p) => [p.pageNumber, p]));
+                        const merged = [];
+
+                        for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
+                            const existing = existingByPage.get(pageNumber);
+                            const ocrText = ocrByPage.get(pageNumber);
+                            const isSparse = sparsePageNumbers.includes(pageNumber);
+
+                            if (isSparse && ocrText && (!existing || ocrText.length > existing.text.length)) {
+                                merged.push({ pageNumber, text: ocrText });
+                                ocrUsed = true;
+                            } else if (existing) {
+                                merged.push({ pageNumber, text: existing.text });
+                            } else if (ocrText) {
+                                merged.push({ pageNumber, text: ocrText });
+                                ocrUsed = true;
+                            }
+                        }
+
+                        pages = merged;
+                    }
+                }
+            } catch (ocrError) {
+                if (ocrError instanceof IngestionError) throw ocrError;
+                console.error(`Scanned PDF OCR failed (${idKey}):`, ocrError.message);
+                if (isPureScannedPdf) {
+                    throw new IngestionError(
+                        "This PDF appears to be scanned and automatic OCR failed. Please try again or upload a text-based PDF.",
+                        "ocr_required"
+                    );
+                }
+            }
+        }
 
         const chunks = chunkPages({
             pages,
@@ -195,6 +257,7 @@ export const processDocument = async (documentId, options = {}) => {
                 $set: {
                     totalPages,
                     totalChunks: chunkDocs.length,
+                    ocrUsed,
                     status: "ready",
                     errorMessage: null,
                 },

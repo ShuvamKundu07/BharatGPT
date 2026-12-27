@@ -7,6 +7,9 @@ import { streamChatRequest } from '../utils/streamChat';
 import toast from 'react-hot-toast';
 
 const MAX_PDF_SIZE_MB = Number(import.meta.env.VITE_MAX_PDF_SIZE_MB) || 4;
+const MAX_IMAGE_SIZE_MB = Number(import.meta.env.VITE_MAX_IMAGE_SIZE_MB) || 4;
+const ALLOWED_IMAGE_MIME = ['image/png', 'image/jpeg', 'image/webp'];
+const DEFAULT_OCR_PROMPT = 'Extract all text from this image and explain or summarize it clearly.';
 
 function ChatBox() {
 
@@ -38,24 +41,85 @@ function ChatBox() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadingFileName, setUploadingFileName] = useState('');
 
+  // Staged image for OCR + visual Q&A
+  const [selectedImage, setSelectedImage] = useState(null); // { file, previewUrl, name, size }
+
   const isDocumentMode = Boolean(activeDocument && activeDocument.status === 'ready');
+
+  const clearSelectedImage = (revoke = true) => {
+    setSelectedImage((prev) => {
+      if (revoke && prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
+  };
+
+  const stageImageFile = (file) => {
+    if (!ALLOWED_IMAGE_MIME.includes(file.type)) {
+      toast.error('Only PNG, JPG/JPEG, and WEBP images are supported for OCR.');
+      return;
+    }
+    if (file.size > MAX_IMAGE_SIZE_MB * 1024 * 1024) {
+      toast.error(`Image must be smaller than ${MAX_IMAGE_SIZE_MB} MB.`);
+      return;
+    }
+    // Detach any active PDF when staging an image for OCR
+    setActiveDocument(null);
+    clearSelectedImage();
+    setMode('text');
+    setSelectedImage({
+      file,
+      previewUrl: URL.createObjectURL(file),
+      name: file.name || 'pasted-image.png',
+      size: file.size,
+    });
+  };
+
+  const handlePaste = (e) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type?.startsWith('image/')) {
+        const pastedFile = item.getAsFile();
+        if (pastedFile) {
+          e.preventDefault();
+          const ext = pastedFile.type === 'image/jpeg' ? 'jpg' : pastedFile.type === 'image/webp' ? 'webp' : 'png';
+          const namedFile = pastedFile.name
+            ? pastedFile
+            : new File([pastedFile], `screenshot-${Date.now()}.${ext}`, { type: pastedFile.type });
+          stageImageFile(namedFile);
+          toast.success('Image attached for OCR! Ask a question or press Send.');
+          break;
+        }
+      }
+    }
+  };
 
   const handleFileChange = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
 
-    if (!user) return toast('Login to upload a PDF');
+    if (!user) return toast('Login to upload a file');
+
+    const isImage =
+      ALLOWED_IMAGE_MIME.includes(file.type) ||
+      /\.(png|jpe?g|webp)$/i.test(file.name || '');
+
+    if (isImage) {
+      stageImageFile(file);
+      return;
+    }
 
     const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
     if (!isPdf) {
-      return toast.error('Please select a valid PDF file (.pdf).');
+      return toast.error('Please select a PDF (.pdf) or an image (PNG, JPG, WEBP).');
     }
 
     if (file.size > MAX_PDF_SIZE_MB * 1024 * 1024) {
       return toast.error(`PDF must be smaller than ${MAX_PDF_SIZE_MB} MB.`);
     }
 
+    clearSelectedImage();
     const formData = new FormData();
     formData.append('file', file);
 
@@ -156,12 +220,14 @@ function ChatBox() {
       return;
     }
 
-    const promptCopy = prompt.trim();
-    if (!promptCopy) return;
+    const rawPrompt = prompt.trim();
+    if (!rawPrompt && !selectedImage) return;
     if (!user) return toast('Login to send message');
 
+    const promptCopy = rawPrompt || (selectedImage ? DEFAULT_OCR_PROMPT : '');
+
     // Guard when a document is attached but still indexing or errored
-    if (activeDocument && activeDocument.status !== 'ready') {
+    if (!selectedImage && activeDocument && activeDocument.status !== 'ready') {
       if (activeDocument.status === 'ocr_required') {
         return toast.error('This PDF is scanned and requires OCR. Remove or detach it to chat normally.');
       }
@@ -174,12 +240,84 @@ function ChatBox() {
     let succeeded = false;
     let streamedAnyToken = false;
     const streamingMessageId = `stream-${Date.now()}`;
+    const ocrImageCopy = selectedImage;
 
     try {
       setLoading(true);
       setPrompt('');
 
-      if (isDocumentMode || mode === 'text') {
+      if (ocrImageCopy) {
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
+        const userMessageId = `user-ocr-${Date.now()}`;
+        setMessages((prev) => [
+          ...prev,
+          {
+            _localId: userMessageId,
+            role: 'user',
+            content: promptCopy,
+            timestamp: Date.now(),
+            isImage: false,
+            attachmentUrl: ocrImageCopy.previewUrl,
+          },
+        ]);
+
+        const formData = new FormData();
+        formData.append('image', ocrImageCopy.file);
+        formData.append('chatId', selectedChat._id);
+        formData.append('prompt', promptCopy);
+
+        const donePayload = await streamChatRequest({
+          path: '/api/message/ocr/stream',
+          body: formData,
+          token,
+          signal: controller.signal,
+          onDelta: (delta) => {
+            if (!streamedAnyToken) {
+              streamedAnyToken = true;
+              setMessages((prev) => [
+                ...prev,
+                {
+                  _streamId: streamingMessageId,
+                  role: 'assistant',
+                  content: delta,
+                  timestamp: Date.now(),
+                  isImage: false,
+                  isStreaming: true,
+                },
+              ]);
+            } else {
+              setMessages((prev) =>
+                prev.map((msg) =>
+                  msg._streamId === streamingMessageId
+                    ? { ...msg, content: msg.content + delta }
+                    : msg
+                )
+              );
+            }
+          },
+        });
+
+        succeeded = true;
+        setMessages((prev) => {
+          const updated = prev.map((msg) => {
+            if (msg._localId === userMessageId && donePayload.attachmentUrl) {
+              return { ...msg, attachmentUrl: donePayload.attachmentUrl };
+            }
+            if (msg._streamId === streamingMessageId) {
+              return donePayload.reply;
+            }
+            return msg;
+          });
+          if (!updated.some((msg) => msg === donePayload.reply)) {
+            updated.push(donePayload.reply);
+          }
+          return updated;
+        });
+        clearSelectedImage(Boolean(donePayload.attachmentUrl));
+        setUser((prev) => ({ ...prev, credits: prev.credits - 1 }));
+      } else if (isDocumentMode || mode === 'text') {
         const controller = new AbortController();
         abortControllerRef.current = controller;
 
@@ -342,6 +480,38 @@ function ChatBox() {
         }
       </div>
 
+      {/* Staged Image Preview for OCR */}
+      {selectedImage && (
+        <div className='w-full max-w-2xl mx-auto mb-2.5 p-2 px-3 rounded-xl bg-primary/15 dark:bg-[#583C79]/25 border border-primary dark:border-[#80609F]/35 flex items-center justify-between gap-3'>
+          <div className='flex items-center gap-3 min-w-0'>
+            <img
+              src={selectedImage.previewUrl}
+              alt={selectedImage.name}
+              className='w-11 h-11 rounded-lg object-cover border border-purple-300 dark:border-[#80609F]/40 shrink-0'
+            />
+            <div className='min-w-0'>
+              <p className='text-xs font-medium truncate text-gray-800 dark:text-primary'>
+                {selectedImage.name}
+              </p>
+              <p className='text-[11px] text-gray-500 dark:text-[#B1A6C0]'>
+                {Math.max(1, Math.round(selectedImage.size / 1024))} KB · Image OCR Ready
+              </p>
+            </div>
+          </div>
+          <button
+            type='button'
+            title='Remove image'
+            onClick={() => clearSelectedImage(true)}
+            className='p-1 text-gray-500 hover:text-gray-800 dark:text-[#B1A6C0] dark:hover:text-white cursor-pointer shrink-0'
+          >
+            <svg className='w-4 h-4' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'>
+              <line x1='18' y1='6' x2='6' y2='18' />
+              <line x1='6' y1='6' x2='18' y2='18' />
+            </svg>
+          </button>
+        </div>
+      )}
+
       {/* Uploaded Document Status & Switcher */}
       <DocumentBar
         documents={documents}
@@ -349,17 +519,20 @@ function ChatBox() {
         uploading={uploading}
         uploadProgress={uploadProgress}
         uploadingFileName={uploadingFileName}
-        onSelectDocument={setActiveDocument}
+        onSelectDocument={(doc) => {
+          clearSelectedImage(true);
+          setActiveDocument(doc);
+        }}
         onDetachDocument={() => setActiveDocument(null)}
         onDeleteDocument={handleDeleteDocument}
         onRetryDocument={handleRetryDocument}
       />
 
-      {/* Hidden PDF File Input */}
+      {/* Hidden PDF / Image File Input */}
       <input
         ref={fileInputRef}
         type='file'
-        accept='.pdf,application/pdf'
+        accept='.pdf,application/pdf,image/png,image/jpeg,image/webp'
         className='hidden'
         onChange={handleFileChange}
       />
@@ -370,8 +543,8 @@ function ChatBox() {
           type='button'
           onClick={() => fileInputRef.current?.click()}
           disabled={uploading}
-          title='Upload PDF'
-          aria-label='Upload PDF'
+          title='Upload PDF or Image (OCR)'
+          aria-label='Upload PDF or Image for OCR'
           className='flex items-center justify-center w-8 h-8 rounded-full hover:bg-purple-200/70 dark:hover:bg-[#80609F]/40 text-purple-700 dark:text-primary transition-colors cursor-pointer shrink-0 disabled:opacity-50'
         >
           <svg className='w-4.5 h-4.5' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'>
@@ -379,7 +552,11 @@ function ChatBox() {
           </svg>
         </button>
 
-        {isDocumentMode ? (
+        {selectedImage ? (
+          <span className='text-xs font-medium px-2.5 py-1 rounded-full bg-purple-200/80 text-purple-900 dark:bg-[#80609F]/40 dark:text-[#E6CCFF] shrink-0'>
+            OCR
+          </span>
+        ) : isDocumentMode ? (
           <span className='text-xs font-medium px-2.5 py-1 rounded-full bg-purple-200/80 text-purple-900 dark:bg-[#80609F]/40 dark:text-[#E6CCFF] shrink-0'>
             PDF
           </span>
@@ -392,11 +569,18 @@ function ChatBox() {
 
         <input
           onChange={(e)=>setPrompt(e.target.value)}
+          onPaste={handlePaste}
           value={prompt}
           type="text"
-          placeholder={isDocumentMode ? 'Ask anything about your document...' : 'Type your prompt here...'}
+          placeholder={
+            selectedImage
+              ? 'Ask about this image (or press Send to extract text)...'
+              : isDocumentMode
+                ? 'Ask anything about your document...'
+                : 'Type your prompt or paste an image...'
+          }
           className='flex-1 w-full text-sm outline-none'
-          required
+          required={!selectedImage}
         />
         <button
           type={loading ? "button" : "submit"}

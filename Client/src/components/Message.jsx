@@ -23,6 +23,15 @@ const Message = ({message}) => {
                 PDF Question
               </span>
             )}
+            {message.attachmentUrl && (
+              <a href={message.attachmentUrl} target='_blank' rel='noreferrer' className='block'>
+                <img
+                  src={message.attachmentUrl}
+                  alt='Uploaded for OCR'
+                  className='max-h-52 w-auto rounded-md border border-gray-200 dark:border-[#80609F]/40 object-contain'
+                />
+              </a>
+            )}
             <p className='text-sm dark:text-primary'>{message.content}</p>
             <span className='text-xs text-gray-400 dark:text-[#B1A6C0]'>{moment(message.timestamp).fromNow()}</span>
           </div>

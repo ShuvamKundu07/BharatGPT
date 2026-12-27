@@ -171,6 +171,7 @@ const DocumentBar = ({
                   {formatFileSize(activeDocument.fileSize)}
                   {activeDocument.totalPages > 0 ? ` · ${activeDocument.totalPages} pages` : ''}
                   {activeDocument.totalChunks > 0 ? ` · ${activeDocument.totalChunks} chunks` : ''}
+                  {activeDocument.ocrUsed ? ' · OCR' : ''}
                 </p>
               </div>
             </div>

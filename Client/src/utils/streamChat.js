@@ -13,13 +13,18 @@ export const streamChatRequest = async ({
   signal,
   onDelta,
 }) => {
+  const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+  };
+  if (!isFormData) {
+    headers["Content-Type"] = "application/json";
+  }
+
   const response = await fetch(`${getBaseUrl()}${path}`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(body),
+    headers,
+    body: isFormData ? body : JSON.stringify(body),
     signal,
   });
 

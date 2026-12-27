@@ -42,6 +42,10 @@ const documentSchema = new mongoose.Schema(
             type: Number,
             default: 0,
         },
+        ocrUsed: {
+            type: Boolean,
+            default: false,
+        },
         status: {
             type: String,
             enum: ["pending", "processing", "ready", "ocr_required", "failed"],
