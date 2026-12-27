@@ -127,24 +127,24 @@ flowchart TD
 With `RAG_ASYNC_INGESTION=true`, processing runs in the background (`202`). Otherwise it runs inline (`201`).
 
 ### 3. Asking a PDF question
-
+ 
 ```mermaid
 sequenceDiagram
     autonumber
-    box rgb(219,234,254) Client
+    box rgba(59,130,246,0.15) Client
         participant U as 💻 Browser
     end
-    box rgb(237,233,254) Server
+    box rgba(139,92,246,0.15) Server
         participant A as ⚙️ API
     end
-    box rgb(252,231,243) AI
+    box rgba(236,72,153,0.15) AI
         participant G as ✨ Gemini
         participant Q as ⚡ Groq
     end
-    box rgb(220,252,231) Data
+    box rgba(34,197,94,0.15) Data
         participant D as 🍃 MongoDB
     end
-
+ 
     U->>A: Question
     A->>A: Check JWT, ownership, ready status, credits
     A->>G: Embed question
@@ -159,25 +159,25 @@ sequenceDiagram
     A->>D: Deduct 1 credit, save chat
     A-->>U: done + page citations
 ```
-
+ 
 ### 4. Buying credits
-
+ 
 ```mermaid
 sequenceDiagram
     autonumber
-    box rgb(219,234,254) Client
+    box rgba(59,130,246,0.15) Client
         participant U as 💻 Browser
     end
-    box rgb(237,233,254) Server
+    box rgba(139,92,246,0.15) Server
         participant A as ⚙️ API
     end
-    box rgb(255,228,230) Payments
+    box rgba(244,63,94,0.15) Payments
         participant S as 💳 Stripe
     end
-    box rgb(220,252,231) Data
+    box rgba(34,197,94,0.15) Data
         participant D as 🍃 MongoDB
     end
-
+ 
     U->>A: Choose plan
     A->>S: Create Checkout session
     A-->>U: Checkout URL
@@ -185,7 +185,7 @@ sequenceDiagram
     S->>A: Signed webhook (payment_intent.succeeded)
     A->>D: Add credits, mark transaction paid
 ```
-
+ 
 ---
 
 ## 🗃️ Database
@@ -258,7 +258,7 @@ cd BharatGPT
 
 ### 2. Configure
 
-Copy [`server/.env.example`](./server/.env.example) to `server/.env`:
+Create `server/.env` :
 
 ```env
 MONGODB_URI=
