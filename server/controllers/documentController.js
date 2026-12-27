@@ -12,7 +12,7 @@ import {
     shouldRunAsyncIngestion,
 } from "../services/rag/ingestionService.js";
 import { retrieveRelevantChunks } from "../services/rag/retrievalService.js";
-import { generateGroundedAnswer } from "../services/rag/ragService.js";
+import { generateGroundedAnswer, streamGroundedAnswer } from "../services/rag/ragService.js";
 
 const MAX_QUESTION_LENGTH = 2000;
 
@@ -401,5 +401,173 @@ export const deleteDocument = async (req, res) => {
             success: false,
             message: error.message || "Failed to delete document.",
         });
+    }
+};
+
+/**
+ * POST /api/documents/:documentId/chat/stream
+ * Streams grounded RAG answer tokens in real time via SSE while keeping
+ * strict ownership filtering, credit deduction, and verified page citations.
+ */
+export const streamChatWithDocument = async (req, res) => {
+    try {
+        const userId = req.user._id;
+        const { documentId } = req.params;
+        const rawQuestion = req.body?.question ?? req.body?.prompt;
+        const chatId = req.body?.chatId;
+
+        if (!isValidObjectId(documentId)) {
+            return res.status(400).json({ success: false, message: "Invalid document ID." });
+        }
+
+        const question = String(rawQuestion || "").trim();
+        if (!question) {
+            return res.status(400).json({ success: false, message: "Please enter a question." });
+        }
+
+        if (question.length > MAX_QUESTION_LENGTH) {
+            return res.status(400).json({
+                success: false,
+                message: `Question is too long. Maximum length is ${MAX_QUESTION_LENGTH} characters.`,
+            });
+        }
+
+        if (req.user.credits < 1) {
+            return res.status(402).json({
+                success: false,
+                message: "You don't have enough credits to use this feature",
+            });
+        }
+
+        const doc = await Document.findOne({ _id: documentId, userId });
+        if (!doc) {
+            return res.status(404).json({ success: false, message: "Document not found." });
+        }
+
+        if (doc.status === "ocr_required") {
+            return res.status(422).json({
+                success: false,
+                message: "This PDF appears to be scanned with no extractable text. OCR is required.",
+            });
+        }
+
+        if (doc.status !== "ready") {
+            return res.status(409).json({
+                success: false,
+                message: `Document is not ready for chat yet (current status: ${doc.status}).`,
+            });
+        }
+
+        let chat = null;
+        if (chatId) {
+            if (!isValidObjectId(chatId)) {
+                return res.status(400).json({ success: false, message: "Invalid chat ID." });
+            }
+            chat = await Chat.findOne({ _id: chatId, userId });
+            if (!chat) {
+                return res.status(404).json({ success: false, message: "Chat session not found." });
+            }
+        }
+
+        const docHistory = chat
+            ? chat.messages.filter(
+                  (m) => m.documentId && String(m.documentId) === String(doc._id)
+              )
+            : [];
+
+        // Set SSE headers before retrieval/generation so connection opens promptly
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.flushHeaders?.();
+
+        let clientClosed = false;
+        res.on("close", () => {
+            if (!res.writableEnded) {
+                clientClosed = true;
+            }
+        });
+
+        const sendEvent = (payload) => {
+            if (clientClosed || res.writableEnded) return;
+            res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        };
+
+        const chunks = await retrieveRelevantChunks({
+            userId,
+            documentId: doc._id,
+            query: question,
+        });
+
+        const { answer, sources } = await streamGroundedAnswer({
+            question,
+            filename: doc.originalName,
+            chunks,
+            conversationHistory: docHistory,
+            shouldStop: () => clientClosed,
+            onToken: (delta) => sendEvent({ type: "delta", text: delta }),
+        });
+
+        if (clientClosed) {
+            return res.end();
+        }
+
+        const now = Date.now();
+        const reply = {
+            role: "assistant",
+            content: answer,
+            timestamp: now,
+            isImage: false,
+            documentId: doc._id,
+            sources,
+        };
+
+        const creditUpdate = await User.updateOne(
+            { _id: userId, credits: { $gte: 1 } },
+            { $inc: { credits: -1 } }
+        );
+
+        if (creditUpdate.modifiedCount === 0) {
+            sendEvent({ type: "error", message: "You don't have enough credits to use this feature" });
+            return res.end();
+        }
+
+        if (chat) {
+            chat.messages.push({
+                role: "user",
+                content: question,
+                timestamp: now,
+                isImage: false,
+                documentId: doc._id,
+            });
+            chat.messages.push(reply);
+            await chat.save();
+        }
+
+        sendEvent({
+            type: "done",
+            reply,
+            sources,
+            document: {
+                _id: doc._id,
+                originalName: doc.originalName,
+            },
+        });
+        return res.end();
+    } catch (error) {
+        console.error("Stream document chat error:", error.message);
+        const msg =
+            error?.status === 429
+                ? "AI is busy. Please wait a few seconds and try again."
+                : error.message || "Failed to generate answer from document.";
+        if (!res.headersSent) {
+            const statusCode = error?.status === 429 ? 429 : 500;
+            return res.status(statusCode).json({ success: false, message: msg });
+        }
+        if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ type: "error", message: msg })}\n\n`);
+            return res.end();
+        }
     }
 };

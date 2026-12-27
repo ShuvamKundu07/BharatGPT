@@ -128,3 +128,78 @@ export const generateGroundedAnswer = async ({
         sources: answerNotFound ? [] : buildVerifiedSources(chunks),
     };
 };
+
+/**
+ * Stream a grounded answer token-by-token using Groq via LangChain.js.
+ * Calls onToken(delta) for each non-empty chunk and returns { answer, sources }.
+ */
+export const streamGroundedAnswer = async ({
+    question,
+    filename,
+    chunks,
+    conversationHistory = [],
+    onToken,
+    shouldStop = () => false,
+}) => {
+    if (!Array.isArray(chunks) || chunks.length === 0) {
+        const fallback =
+            "I could not find relevant information in the uploaded document to answer your question. Try rephrasing your question or checking if the topic is covered in this PDF.";
+        if (onToken) onToken(fallback);
+        return {
+            answer: fallback,
+            sources: [],
+        };
+    }
+
+    const llm = getGroqClient();
+    const contextBlock = formatContextBlock(chunks);
+    const systemPrompt = buildSystemPrompt(filename, contextBlock);
+
+    const recentHistory = conversationHistory
+        .filter((m) => m?.role && m?.content && !m?.isImage)
+        .slice(-MAX_HISTORY_MESSAGES)
+        .map((m) =>
+            m.role === "user"
+                ? new HumanMessage(String(m.content))
+                : new AIMessage(String(m.content))
+        );
+
+    const messages = [
+        new SystemMessage(systemPrompt),
+        ...recentHistory,
+        new HumanMessage(String(question).trim()),
+    ];
+
+    const stream = await llm.stream(messages);
+    let fullAnswer = "";
+
+    for await (const chunk of stream) {
+        if (shouldStop()) break;
+        const delta =
+            typeof chunk?.content === "string"
+                ? chunk.content
+                : Array.isArray(chunk?.content)
+                  ? chunk.content.map((part) => (typeof part === "string" ? part : part?.text || "")).join("")
+                  : "";
+
+        if (delta) {
+            fullAnswer += delta;
+            if (onToken) onToken(delta);
+        }
+    }
+
+    const answer = fullAnswer.trim();
+    if (!answer && !shouldStop()) {
+        throw new Error("Received an empty response from the language model.");
+    }
+
+    const lowerAnswer = answer.toLowerCase();
+    const answerNotFound =
+        lowerAnswer.includes("could not find this information in the uploaded document") ||
+        lowerAnswer.includes("not mentioned in the uploaded document");
+
+    return {
+        answer,
+        sources: answerNotFound ? [] : buildVerifiedSources(chunks),
+    };
+};

@@ -3,6 +3,7 @@ import { useAppContext } from '../context/AppContext'
 import { assets } from '../assets/assets';
 import Message from './Message';
 import DocumentBar from './DocumentBar';
+import { streamChatRequest } from '../utils/streamChat';
 import toast from 'react-hot-toast';
 
 const MAX_PDF_SIZE_MB = Number(import.meta.env.VITE_MAX_PDF_SIZE_MB) || 4;
@@ -11,6 +12,7 @@ function ChatBox() {
 
   const containerRef = useRef(null)
   const fileInputRef = useRef(null)
+  const abortControllerRef = useRef(null)
 
   const {
     selectedChat,
@@ -140,9 +142,19 @@ function ChatBox() {
     await deleteDocument(documentId);
   };
 
+  const stopStreaming = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  };
+
   const onSubmit = async(e) => {
     e.preventDefault();
-    if (loading) return;
+    if (loading) {
+      stopStreaming();
+      return;
+    }
 
     const promptCopy = prompt.trim();
     if (!promptCopy) return;
@@ -160,35 +172,77 @@ function ChatBox() {
     }
 
     let succeeded = false;
+    let streamedAnyToken = false;
+    const streamingMessageId = `stream-${Date.now()}`;
 
     try {
       setLoading(true);
       setPrompt('');
 
-      if (isDocumentMode) {
+      if (isDocumentMode || mode === 'text') {
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
         const userMessage = {
           role: 'user',
           content: promptCopy,
           timestamp: Date.now(),
           isImage: false,
-          documentId: activeDocument._id,
+          ...(isDocumentMode ? { documentId: activeDocument._id } : {}),
         };
         setMessages((prev) => [...prev, userMessage]);
 
-        const { data } = await axios.post(
-          `/api/documents/${activeDocument._id}/chat`,
-          { question: promptCopy, chatId: selectedChat?._id },
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
+        const streamPath = isDocumentMode
+          ? `/api/documents/${activeDocument._id}/chat/stream`
+          : '/api/message/text/stream';
 
-        if (data.success) {
-          succeeded = true;
-          setMessages((prev) => [...prev, data.reply]);
-          setUser((prev) => ({ ...prev, credits: prev.credits - 1 }));
-        } else {
-          toast.error(data.message);
-          setMessages((prev) => prev.slice(0, -1));
-        }
+        const streamBody = isDocumentMode
+          ? { question: promptCopy, chatId: selectedChat?._id }
+          : { chatId: selectedChat._id, prompt: promptCopy };
+
+        const donePayload = await streamChatRequest({
+          path: streamPath,
+          body: streamBody,
+          token,
+          signal: controller.signal,
+          onDelta: (delta) => {
+            if (!streamedAnyToken) {
+              streamedAnyToken = true;
+              setMessages((prev) => [
+                ...prev,
+                {
+                  _streamId: streamingMessageId,
+                  role: 'assistant',
+                  content: delta,
+                  timestamp: Date.now(),
+                  isImage: false,
+                  isStreaming: true,
+                  ...(isDocumentMode ? { documentId: activeDocument._id } : {}),
+                },
+              ]);
+            } else {
+              setMessages((prev) =>
+                prev.map((msg) =>
+                  msg._streamId === streamingMessageId
+                    ? { ...msg, content: msg.content + delta }
+                    : msg
+                )
+              );
+            }
+          },
+        });
+
+        succeeded = true;
+        setMessages((prev) => {
+          const exists = prev.some((msg) => msg._streamId === streamingMessageId);
+          if (exists) {
+            return prev.map((msg) =>
+              msg._streamId === streamingMessageId ? donePayload.reply : msg
+            );
+          }
+          return [...prev, donePayload.reply];
+        });
+        setUser((prev) => ({ ...prev, credits: prev.credits - 1 }));
       } else {
         setMessages(prev => [...prev, {role: 'user', content: promptCopy, timestamp: Date.now(), isImage: false}])
 
@@ -213,10 +267,27 @@ function ChatBox() {
       }
     } 
     catch (error) {
-      toast.error(error.response?.data?.message || error.message);
-      setMessages((prev) => prev.slice(0, -1));
+      if (error.name === 'AbortError') {
+        succeeded = true;
+        setMessages((prev) =>
+          prev.map((msg) =>
+            msg._streamId === streamingMessageId
+              ? { ...msg, isStreaming: false }
+              : msg
+          )
+        );
+      } else {
+        toast.error(error.response?.data?.message || error.message);
+        if (streamedAnyToken) {
+          setMessages((prev) =>
+            prev.filter((msg) => msg._streamId !== streamingMessageId)
+          );
+        }
+        setMessages((prev) => prev.slice(0, -1));
+      }
     }
     finally{
+      abortControllerRef.current = null;
       if (!succeeded) {
         setPrompt(promptCopy);
       }
@@ -261,9 +332,9 @@ function ChatBox() {
 
         {messages.map((message,index)=> <Message key={index} message={message}/>)}
 
-        {/* Three Dots Loading */}
+        {/* Three Dots Loading (only shown until first streamed token arrives) */}
         {
-          loading && <div className='loader flex items-center gap-1.5 '>
+          loading && !messages.some((m) => m.isStreaming) && <div className='loader flex items-center gap-1.5 '>
             <div className='w-1.5 h-1.5 rounded-full bg-gray-500 dark:bg-white animate-bounce'></div>
             <div className='w-1.5 h-1.5 rounded-full bg-gray-500 dark:bg-white animate-bounce'></div>
             <div className='w-1.5 h-1.5 rounded-full bg-gray-500 dark:bg-white animate-bounce'></div>
@@ -327,8 +398,12 @@ function ChatBox() {
           className='flex-1 w-full text-sm outline-none'
           required
         />
-        <button type="submit" disabled={loading}>
-          <img src={loading ? assets.stop_icon : assets.send_icon} className='w-8 cursor-pointer' alt="" />
+        <button
+          type={loading ? "button" : "submit"}
+          onClick={loading ? stopStreaming : undefined}
+          title={loading ? "Stop generating" : "Send"}
+        >
+          <img src={loading ? assets.stop_icon : assets.send_icon} className='w-8 cursor-pointer' alt={loading ? "Stop" : "Send"} />
         </button>
       </form>
     </div>

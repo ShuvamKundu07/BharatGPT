@@ -66,6 +66,116 @@ export const textMessageController = async(req, res) => {
     }
 }
 
+// Streaming Text-based AI Chat Message Controller (SSE)
+export const streamTextMessageController = async (req, res) => {
+    const userId = req.user._id;
+    const { chatId, prompt } = req.body;
+
+    try {
+        if (!prompt || !String(prompt).trim()) {
+            return res.status(400).json({ success: false, message: "Prompt cannot be empty" });
+        }
+
+        if (req.user.credits < 1) {
+            return res.status(402).json({ success: false, message: "You don't have enough credits to use this feature" });
+        }
+
+        const chat = await Chat.findOne({ userId, _id: chatId });
+        if (!chat) {
+            return res.status(404).json({ success: false, message: "Chat session not found" });
+        }
+
+        const cleanPrompt = String(prompt).trim();
+        const userMessage = { role: "user", content: cleanPrompt, timestamp: Date.now(), isImage: false };
+
+        const cleanMessages = [...chat.messages, userMessage]
+            .filter(m => m.role && m.content)
+            .map(m => ({
+                role: m.role === "user" ? "user" : "assistant",
+                content: String(m.content)
+            }));
+
+        // Configure SSE headers for real-time streaming (Vercel & Nginx compatible)
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.flushHeaders?.();
+
+        let clientClosed = false;
+        res.on("close", () => {
+            if (!res.writableEnded) {
+                clientClosed = true;
+            }
+        });
+
+        const sendEvent = (payload) => {
+            if (clientClosed || res.writableEnded) return;
+            res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        };
+
+        const stream = await openai.chat.completions.create({
+            model: "gemini-2.5-flash",
+            messages: cleanMessages,
+            stream: true,
+        });
+
+        let fullText = "";
+
+        for await (const chunk of stream) {
+            if (clientClosed) break;
+            const delta = chunk.choices?.[0]?.delta?.content || "";
+            if (delta) {
+                fullText += delta;
+                sendEvent({ type: "delta", text: delta });
+            }
+        }
+
+        if (clientClosed) {
+            return res.end();
+        }
+
+        const finalContent = fullText.trim();
+        if (!finalContent) {
+            sendEvent({ type: "error", message: "Received an empty response from the AI model." });
+            return res.end();
+        }
+
+        const reply = {
+            role: "assistant",
+            content: finalContent,
+            timestamp: Date.now(),
+            isImage: false
+        };
+
+        const creditUpdate = await User.updateOne(
+            { _id: userId, credits: { $gte: 1 } },
+            { $inc: { credits: -1 } }
+        );
+
+        if (creditUpdate.modifiedCount === 0) {
+            sendEvent({ type: "error", message: "You don't have enough credits to use this feature" });
+            return res.end();
+        }
+
+        chat.messages.push(userMessage);
+        chat.messages.push(reply);
+        await chat.save();
+
+        sendEvent({ type: "done", reply });
+        return res.end();
+    } catch (error) {
+        console.error("Stream Text Controller Failure:", error.message);
+        if (!res.headersSent) {
+            return res.status(500).json({ success: false, message: error.message });
+        }
+        if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ type: "error", message: error.message || "Streaming failed." })}\n\n`);
+            return res.end();
+        }
+    }
+}
+
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

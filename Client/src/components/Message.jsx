@@ -8,8 +8,10 @@ import SourceCitations from './SourceCitations'
 const Message = ({message}) => {
 
   useEffect(()=>{
-    Prism.highlightAll()
-  },[message.content])
+    if (!message.isStreaming) {
+      Prism.highlightAll()
+    }
+  },[message.content, message.isStreaming])
 
   return (
     <div>
@@ -35,12 +37,17 @@ const Message = ({message}) => {
         :
         (
           <>
-            <div className='text-sm dark:text-primary reset-tw'><Markdown>{message.content}</Markdown></div>
+            <div className='text-sm dark:text-primary reset-tw'>
+              <Markdown>{message.content}</Markdown>
+              {message.isStreaming && (
+                <span className='inline-block w-1.5 h-4 ml-1 align-middle bg-purple-600 dark:bg-primary animate-pulse rounded-xs' />
+              )}
+            </div>
             <SourceCitations sources={message.sources} />
           </>
         )
         }
-        <span className='text-xs text-gray-400 dark:text-[#B1A6C0] '>{moment(message.timestamp).fromNow()}</span>
+        <span className='text-xs text-gray-400 dark:text-[#B1A6C0] '>{message.isStreaming ? 'Generating...' : moment(message.timestamp).fromNow()}</span>
       </div>
       )
     }
