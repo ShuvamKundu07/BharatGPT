@@ -254,8 +254,6 @@ cd BharatGPT
 (cd Client && npm install)
 ```
 
-> ⚠️ Folder names are case-sensitive: `Client/` and `server/`.
-
 ### 2. Configure
 
 Create `server/.env` :
@@ -354,7 +352,6 @@ Protected routes (🔒) expect `Authorization: Bearer <token>` (a raw token is a
 | `POST` | `/api/user/register` | | `name, email, password` | Returns token |
 | `POST` | `/api/user/login` | | `email, password` | Returns token |
 | `GET` | `/api/user/data` | ✅ | – | Current user |
-| `GET` | `/api/user/published-images` | | – | Community images |
 | `GET` | `/api/chat/create` | ✅ | – | New chat |
 | `GET` | `/api/chat/get` | ✅ | – | Latest first |
 | `POST` | `/api/chat/rename` | ✅ | `chatId, name` | 1–80 characters |
@@ -432,25 +429,3 @@ Deploy `Client/` and `server/` as **two separate projects**.
 **Frontend:** set `VITE_SERVER_URL` to the backend URL. [`vercel.json`](./Client/vercel.json) handles SPA routing.
 
 ---
-
-## 🔐 Security
-
-- **Auth:** bcrypt (10 rounds), JWT on protected routes, password excluded from `req.user`.
-- **Uploads:** extension, MIME type, size and magic-byte checks.
-- **Private PDFs:** stored privately, fetched server-side with 300 s signed URLs.
-- **Isolation:** document lookups and vector searches are filtered by `userId` (and `documentId`).
-- **Prompt injection:** RAG and OCR prompts treat file text as untrusted data.
-- **Citations:** built from chunk metadata, hidden when the answer is not found.
-- **Credits:** atomic `credits >= 1` guard on streaming and RAG routes.
-- **Limits and origins:** per-user (or IP) rate limits and a CORS allowlist.
-- **Webhooks:** raw body is read before `express.json()` so signatures verify.
-
----
-
-## 🗺️ Roadmap
-
-- [ ] Community Gallery page and `isPublished` toggle in the chat box
-- [ ] Multi-PDF questions and clickable page previews
-- [ ] Webhook idempotency and null checks, faster payment confirmation
-- [ ] Save stopped or partial replies; copy and regenerate buttons
-- [ ] Tests for chunking, auth and webhooks
